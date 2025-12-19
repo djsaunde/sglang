@@ -9,6 +9,7 @@ from sglang.srt.lora.backend.chunked_backend import ChunkedSgmvLoRABackend
 from sglang.srt.lora.triton_ops import (
     chunked_sgmv_lora_expand_forward,
     chunked_sgmv_lora_shrink_forward,
+    embedding_lora_a_sgmv_fwd,
 )
 from sglang.srt.lora.triton_ops.chunked_sgmv_expand import _chunked_lora_expand_kernel
 from sglang.srt.lora.triton_ops.chunked_sgmv_shrink import _chunked_lora_shrink_kernel
@@ -184,6 +185,71 @@ def reference_sgmv_expand(
     return output
 
 
+def reference_embedding_lora_a(
+    input_ids: torch.Tensor,
+    weights: torch.Tensor,
+    batch_info: LoRABatchInfo,
+    seq_lengths: List[int],
+    lora_assignments: List[str],
+    vocab_size: int,
+    extra_embeddings: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """
+    Simple sequence-level reference implementation of embedding LoRA A lookup.
+
+    Args:
+        input_ids: (total_seq_len,) - Token IDs
+        weights: (num_loras, rank, vocab_size) - LoRA A embedding weights
+        batch_info: Batch information (only used for lora_ranks)
+        seq_lengths: Length of each sequence
+        lora_assignments: LoRA name for each sequence
+        vocab_size: Base vocabulary size
+        extra_embeddings: (num_loras, num_extra_tokens, rank) - Extra token embeddings
+
+    Returns:
+        output: (total_seq_len, max_rank) - Embedded features
+    """
+    total_seq_len = input_ids.shape[0]
+    _, max_rank, _ = weights.shape
+
+    output = torch.zeros(
+        total_seq_len, max_rank, dtype=weights.dtype, device=weights.device
+    )
+
+    unique_loras = sorted(set(lora_assignments))
+    lora_name_to_idx = {name: idx for idx, name in enumerate(unique_loras)}
+    lora_ranks = batch_info.lora_ranks.cpu().numpy()
+
+    token_offset = 0
+    for seq_len, lora_name in zip(seq_lengths, lora_assignments):
+        if seq_len == 0:
+            continue
+
+        lora_idx = lora_name_to_idx[lora_name]
+        rank = lora_ranks[lora_idx]
+
+        if rank > 0:
+            for i in range(seq_len):
+                token_id = input_ids[token_offset + i].item()
+
+                if extra_embeddings is not None and token_id >= vocab_size:
+                    # Use extra embeddings
+                    extra_token_id = token_id - vocab_size
+                    output[token_offset + i, :rank] = extra_embeddings[
+                        lora_idx, extra_token_id, :rank
+                    ]
+                else:
+                    # Use regular LoRA A weights
+                    token_id_clamped = min(token_id, vocab_size - 1)
+                    output[token_offset + i, :rank] = weights[
+                        lora_idx, :rank, token_id_clamped
+                    ]
+
+        token_offset += seq_len
+
+    return output
+
+
 class TestChunkedSGMV(unittest.TestCase):
 
     # Test configuration constants
@@ -341,6 +407,12 @@ class TestChunkedSGMV(unittest.TestCase):
             class MockForwardMode:
                 def is_extend(self):
                     return batch_mode == BatchMode.PREFILL
+
+                def is_decode(self):
+                    return batch_mode == BatchMode.DECODE
+
+                def is_target_verify(self):
+                    return False
 
             return MockForwardBatch(len(seq_lengths), seq_lengths)
 
@@ -754,6 +826,362 @@ class TestChunkedSGMV(unittest.TestCase):
                     seq_lengths,
                     lora_assignments,
                     f"decode skewed batch_size={batch_size}",
+                )
+
+    # === Embedding LoRA A SGMV Tests ===
+
+    def create_embedding_lora_weights(
+        self, lora_name: str, vocab_size: int, max_rank: int
+    ) -> torch.Tensor:
+        """Create LoRA A embedding weights for given configuration"""
+        rank = self.lora_configs[lora_name][0]
+
+        if rank == 0:
+            return torch.zeros(
+                max_rank, vocab_size, dtype=self.dtype, device=self.device
+            )
+
+        weights = torch.randn(rank, vocab_size, dtype=self.dtype, device=self.device)
+        # Pad to max_rank if needed
+        if rank < max_rank:
+            padded = torch.zeros(
+                max_rank, vocab_size, dtype=self.dtype, device=self.device
+            )
+            padded[:rank, :] = weights
+            return padded
+        return weights
+
+    def create_embedding_test_batch(
+        self,
+        batch_composition: BatchComposition,
+        batch_size: int,
+        batch_mode: BatchMode = BatchMode.PREFILL,
+        vocab_size: int = 32000,
+        include_extra_tokens: bool = False,
+        num_extra_tokens: int = 10,
+    ) -> Tuple[
+        torch.Tensor,
+        torch.Tensor,
+        LoRABatchInfo,
+        List[int],
+        List[str],
+        int,
+        Optional[torch.Tensor],
+    ]:
+        """Create test batch for embedding LoRA A tests"""
+        reset_kernel_cache()
+
+        seq_lengths = self.generate_sequence_lengths(
+            batch_size, batch_mode, 1, self.max_seq_len
+        )
+
+        if batch_composition == BatchComposition.UNIFORM:
+            lora_assignments = ["lora_A"] * batch_size
+        elif batch_composition == BatchComposition.MIXED:
+            lora_names = ["lora_A", "lora_B", "lora_C", None]
+            lora_assignments = [
+                lora_names[i % len(lora_names)] for i in range(batch_size)
+            ]
+        elif batch_composition == BatchComposition.SKEWED:
+            num_minority = max(1, batch_size // 8)
+            lora_assignments = ["lora_A"] * num_minority + ["lora_B"] * (
+                batch_size - num_minority
+            )
+            random.shuffle(lora_assignments)
+        elif batch_composition == BatchComposition.NONE:
+            lora_assignments = [None] * batch_size
+        else:
+            raise ValueError(f"Unknown batch composition: {batch_composition}")
+
+        total_seq_len = sum(seq_lengths)
+
+        # Generate random token IDs
+        max_token_id = vocab_size
+        if include_extra_tokens:
+            max_token_id = vocab_size + num_extra_tokens
+        input_ids = torch.randint(
+            0, max_token_id, (total_seq_len,), dtype=torch.int64, device=self.device
+        )
+
+        normalized_assignments = [
+            name if name is not None else "_NO_LORA_" for name in lora_assignments
+        ]
+        unique_loras = sorted(set(normalized_assignments))
+
+        # Get max rank across all LoRAs
+        max_rank = max(self.lora_configs[name][0] for name in unique_loras)
+        if max_rank == 0:
+            max_rank = 1  # Avoid zero-size tensors
+
+        # Create stacked embedding weights
+        embedding_weights = torch.zeros(
+            len(unique_loras),
+            max_rank,
+            vocab_size,
+            dtype=self.dtype,
+            device=self.device,
+        )
+        for idx, lora_name in enumerate(unique_loras):
+            rank = self.lora_configs[lora_name][0]
+            if rank > 0:
+                embedding_weights[idx, :rank, :] = torch.randn(
+                    rank, vocab_size, dtype=self.dtype, device=self.device
+                )
+
+        # Create extra embeddings if needed
+        extra_embeddings = None
+        if include_extra_tokens:
+            extra_embeddings = torch.randn(
+                len(unique_loras),
+                num_extra_tokens,
+                max_rank,
+                dtype=self.dtype,
+                device=self.device,
+            )
+
+        batch_info = self.create_batch_info(
+            seq_lengths, normalized_assignments, batch_mode
+        )
+
+        return (
+            input_ids,
+            embedding_weights,
+            batch_info,
+            seq_lengths,
+            normalized_assignments,
+            vocab_size,
+            extra_embeddings,
+        )
+
+    def _compare_embedding_outputs(
+        self,
+        kernel_output: torch.Tensor,
+        reference_output: torch.Tensor,
+        seq_lengths: List[int],
+        lora_assignments: List[str],
+        batch_info: LoRABatchInfo,
+        test_name: str,
+    ):
+        """Compare only the valid portions of embedding outputs."""
+        unique_loras = sorted(set(lora_assignments))
+        lora_name_to_idx = {name: idx for idx, name in enumerate(unique_loras)}
+        lora_ranks = batch_info.lora_ranks.cpu().numpy()
+
+        token_offset = 0
+        for seq_idx, (seq_len, lora_name) in enumerate(
+            zip(seq_lengths, lora_assignments)
+        ):
+            if seq_len == 0:
+                continue
+
+            lora_idx = lora_name_to_idx[lora_name]
+            rank = lora_ranks[lora_idx]
+
+            if rank > 0:
+                kernel_seq = kernel_output[token_offset : token_offset + seq_len, :rank]
+                reference_seq = reference_output[
+                    token_offset : token_offset + seq_len, :rank
+                ]
+
+                torch.testing.assert_close(
+                    kernel_seq,
+                    reference_seq,
+                    rtol=self.RTOL,
+                    atol=self.ATOL,
+                    msg=f"Embedding LoRA A failed for {test_name}, sequence {seq_idx} ({lora_name})",
+                )
+
+            token_offset += seq_len
+
+    def test_embedding_lora_a_basic(self):
+        """Test basic embedding LoRA A SGMV operation"""
+        for batch_size in [1, 2, 16, 64]:
+            with self.subTest(batch_size=batch_size):
+                (
+                    input_ids,
+                    weights,
+                    batch_info,
+                    seq_lengths,
+                    lora_assignments,
+                    vocab_size,
+                    _,
+                ) = self.create_embedding_test_batch(
+                    BatchComposition.UNIFORM, batch_size
+                )
+
+                kernel_output = embedding_lora_a_sgmv_fwd(
+                    input_ids, weights, batch_info, vocab_size
+                )
+                reference_output = reference_embedding_lora_a(
+                    input_ids,
+                    weights,
+                    batch_info,
+                    seq_lengths,
+                    lora_assignments,
+                    vocab_size,
+                )
+
+                self._compare_embedding_outputs(
+                    kernel_output,
+                    reference_output,
+                    seq_lengths,
+                    lora_assignments,
+                    batch_info,
+                    f"basic batch_size={batch_size}",
+                )
+
+    def test_embedding_lora_a_mixed(self):
+        """Test embedding LoRA A with mixed LoRA assignments"""
+        for batch_size in [1, 2, 16, 64]:
+            with self.subTest(batch_size=batch_size):
+                (
+                    input_ids,
+                    weights,
+                    batch_info,
+                    seq_lengths,
+                    lora_assignments,
+                    vocab_size,
+                    _,
+                ) = self.create_embedding_test_batch(BatchComposition.MIXED, batch_size)
+
+                kernel_output = embedding_lora_a_sgmv_fwd(
+                    input_ids, weights, batch_info, vocab_size
+                )
+                reference_output = reference_embedding_lora_a(
+                    input_ids,
+                    weights,
+                    batch_info,
+                    seq_lengths,
+                    lora_assignments,
+                    vocab_size,
+                )
+
+                self._compare_embedding_outputs(
+                    kernel_output,
+                    reference_output,
+                    seq_lengths,
+                    lora_assignments,
+                    batch_info,
+                    f"mixed batch_size={batch_size}",
+                )
+
+    def test_embedding_lora_a_skewed(self):
+        """Test embedding LoRA A with skewed LoRA distribution"""
+        for batch_size in [1, 2, 16, 64]:
+            with self.subTest(batch_size=batch_size):
+                (
+                    input_ids,
+                    weights,
+                    batch_info,
+                    seq_lengths,
+                    lora_assignments,
+                    vocab_size,
+                    _,
+                ) = self.create_embedding_test_batch(
+                    BatchComposition.SKEWED, batch_size
+                )
+
+                kernel_output = embedding_lora_a_sgmv_fwd(
+                    input_ids, weights, batch_info, vocab_size
+                )
+                reference_output = reference_embedding_lora_a(
+                    input_ids,
+                    weights,
+                    batch_info,
+                    seq_lengths,
+                    lora_assignments,
+                    vocab_size,
+                )
+
+                self._compare_embedding_outputs(
+                    kernel_output,
+                    reference_output,
+                    seq_lengths,
+                    lora_assignments,
+                    batch_info,
+                    f"skewed batch_size={batch_size}",
+                )
+
+    def test_embedding_lora_a_decode(self):
+        """Test embedding LoRA A in decode mode (all sequences length 1)"""
+        for batch_size in [1, 2, 16, 64]:
+            with self.subTest(batch_size=batch_size):
+                (
+                    input_ids,
+                    weights,
+                    batch_info,
+                    seq_lengths,
+                    lora_assignments,
+                    vocab_size,
+                    _,
+                ) = self.create_embedding_test_batch(
+                    BatchComposition.MIXED, batch_size, BatchMode.DECODE
+                )
+
+                kernel_output = embedding_lora_a_sgmv_fwd(
+                    input_ids, weights, batch_info, vocab_size
+                )
+                reference_output = reference_embedding_lora_a(
+                    input_ids,
+                    weights,
+                    batch_info,
+                    seq_lengths,
+                    lora_assignments,
+                    vocab_size,
+                )
+
+                self._compare_embedding_outputs(
+                    kernel_output,
+                    reference_output,
+                    seq_lengths,
+                    lora_assignments,
+                    batch_info,
+                    f"decode batch_size={batch_size}",
+                )
+
+    def test_embedding_lora_a_with_extra_tokens(self):
+        """Test embedding LoRA A with extra vocabulary tokens"""
+        for batch_size in [1, 2, 16, 64]:
+            with self.subTest(batch_size=batch_size):
+                (
+                    input_ids,
+                    weights,
+                    batch_info,
+                    seq_lengths,
+                    lora_assignments,
+                    vocab_size,
+                    extra_embeddings,
+                ) = self.create_embedding_test_batch(
+                    BatchComposition.MIXED,
+                    batch_size,
+                    include_extra_tokens=True,
+                    num_extra_tokens=10,
+                )
+
+                kernel_output = embedding_lora_a_sgmv_fwd(
+                    input_ids,
+                    weights,
+                    batch_info,
+                    vocab_size,
+                    extra_embeddings=extra_embeddings,
+                )
+                reference_output = reference_embedding_lora_a(
+                    input_ids,
+                    weights,
+                    batch_info,
+                    seq_lengths,
+                    lora_assignments,
+                    vocab_size,
+                    extra_embeddings=extra_embeddings,
+                )
+
+                self._compare_embedding_outputs(
+                    kernel_output,
+                    reference_output,
+                    seq_lengths,
+                    lora_assignments,
+                    batch_info,
+                    f"extra_tokens batch_size={batch_size}",
                 )
 
 
